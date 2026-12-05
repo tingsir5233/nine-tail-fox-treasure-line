@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>九尾狐寶藏 LineGame · 原創 Slot 示範</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="gJade" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9ff5d2"/><stop offset="1" stop-color="#0e9f78"/></linearGradient>
+    <linearGradient id="gSap" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9fd0ff"/><stop offset="1" stop-color="#2557c7"/></linearGradient>
+    <linearGradient id="gEme" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d8ff8a"/><stop offset="1" stop-color="#2f9d2f"/></linearGradient>
+    <linearGradient id="gAme" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f1b6ff"/><stop offset="1" stop-color="#7a2bc9"/></linearGradient>
+    <radialGradient id="gWild" cx=".4" cy=".35" r=".8"><stop offset="0" stop-color="#fff6c2"/><stop offset=".55" stop-color="#f6c85f"/><stop offset="1" stop-color="#b9700f"/></radialGradient>
+    <radialGradient id="gBonus" cx=".4" cy=".35" r=".8"><stop offset="0" stop-color="#ffe3ff"/><stop offset=".5" stop-color="#b76bff"/><stop offset="1" stop-color="#3b1a8c"/></radialGradient>
+    <symbol id="s0" viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="url(#gJade)" stroke="#e8fff6" stroke-width="3"/><circle cx="50" cy="50" r="14" fill="#0b6e55" opacity=".55"/><ellipse cx="38" cy="36" rx="10" ry="6" fill="#fff" opacity=".55" transform="rotate(-30 38 36)"/></symbol>
+    <symbol id="s1" viewBox="0 0 100 100"><polygon points="50,12 84,31 84,69 50,88 16,69 16,31" fill="url(#gSap)" stroke="#e5f2ff" stroke-width="3"/><polygon points="50,12 84,31 50,50 16,31" fill="#fff" opacity=".28"/><polygon points="50,50 84,69 50,88 16,69" fill="#0a1f5c" opacity=".3"/></symbol>
+    <symbol id="s2" viewBox="0 0 100 100"><polygon points="28,14 72,14 88,30 88,70 72,86 28,86 12,70 12,30" fill="url(#gEme)" stroke="#f3ffd9" stroke-width="3"/><rect x="30" y="30" width="40" height="40" fill="#1c6b1c" opacity=".35"/><polygon points="28,14 72,14 60,30 40,30" fill="#fff" opacity=".35"/></symbol>
+    <symbol id="s3" viewBox="0 0 100 100"><polygon points="50,8 88,50 50,92 12,50" fill="url(#gAme)" stroke="#fbe9ff" stroke-width="3"/><polygon points="50,8 88,50 50,50" fill="#fff" opacity=".3"/><polygon points="50,50 88,50 50,92" fill="#3d0f75" opacity=".3"/></symbol>
+    <symbol id="sW" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="url(#gWild)" stroke="#fff3c2" stroke-width="4"/><circle cx="50" cy="50" r="32" fill="none" stroke="#8a4f06" stroke-width="2" stroke-dasharray="3 4"/><text x="50" y="58" text-anchor="middle" font-size="25" font-weight="900" fill="#5a2f00" font-family="system-ui,sans-serif">WILD</text></symbol>
+    <symbol id="sB" viewBox="0 0 100 100"><circle cx="50" cy="48" r="36" fill="url(#gBonus)" stroke="#f3dcff" stroke-width="4"/><ellipse cx="38" cy="34" rx="11" ry="6" fill="#fff" opacity=".6" transform="rotate(-30 38 34)"/><rect x="22" y="78" width="56" height="12" rx="5" fill="#6d4a12" stroke="#f6c85f" stroke-width="2"/><text x="50" y="57" text-anchor="middle" font-size="17" font-weight="900" fill="#fff" font-family="system-ui,sans-serif">BONUS</text></symbol>
+    <linearGradient id="gTail" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff6e8"/><stop offset=".45" stop-color="#ffb35c"/><stop offset="1" stop-color="#e2711d"/></linearGradient>
+    <linearGradient id="gFox" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc46b"/><stop offset="1" stop-color="#e2711d"/></linearGradient>
+  </defs>
+</svg>
+
+<div class="scene">
+  <div class="stars"></div>
+  <button class="round back" id="backBtn" aria-label="返回" title="返回">‹</button>
+  <div class="fsbar" id="fsbar"></div>
+  <main class="play">
+    <div class="left"><aside class="tablet" id="tablet" aria-label="連線數"><small>固定連線</small><div id="lineCount"></div></aside></div>
+    <div class="boardwrap">
+      <div class="board" id="board">
+        <div class="grid" id="grid" role="img" aria-label="5×3 遊戲盤面"></div>
+        <svg class="lines" id="lines" aria-hidden="true"></svg>
+        <div class="banner" id="banner"></div>
+      </div>
+    </div>
+    <div class="right">
+      <div class="hero" aria-hidden="true">
+        <svg viewBox="0 0 220 280">
+          <g id="tails"></g>
+          <ellipse cx="110" cy="232" rx="42" ry="44" fill="url(#gFox)"/>
+          <ellipse cx="110" cy="244" rx="24" ry="30" fill="#fff0da"/>
+          <polygon points="76,150 70,104 104,136" fill="url(#gFox)"/><polygon points="144,150 150,104 116,136" fill="url(#gFox)"/>
+          <polygon points="80,142 77,116 98,136" fill="#ffb6a0"/><polygon points="140,142 143,116 122,136" fill="#ffb6a0"/>
+          <circle cx="110" cy="170" r="38" fill="url(#gFox)"/>
+          <path d="M110 182 C84 176 74 190 80 200 C92 214 128 214 140 200 C146 190 136 176 110 182Z" fill="#fff0da"/>
+          <path d="M92 164 q8 -8 16 0" stroke="#3a1c0a" stroke-width="3.5" fill="none" stroke-linecap="round"/><path d="M112 164 q8 -8 16 0" stroke="#3a1c0a" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+          <ellipse cx="110" cy="184" rx="6" ry="4.5" fill="#3a1c0a"/>
+          <polygon points="110,128 118,140 110,152 102,140" fill="#7ee8d0" stroke="#e6fff8" stroke-width="2"/>
+        </svg>
+      </div>
+      <div class="cluster">
+        <div class="autopop" id="autopop" role="menu" aria-label="自動旋轉次數"><span>自動旋轉</span><button data-n="20">20</button><button data-n="50">50</button><button data-n="100">100</button><button data-n="-1" aria-label="無限次">∞</button></div>
+        <button class="round" id="turbo" aria-label="快速模式" title="快速模式">⚡</button>
+        <button class="spin" id="spin" aria-label="旋轉"><svg viewBox="0 0 24 24" fill="none" stroke="#2a1700" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4v5h-5"/></svg></button>
+        <button class="round" id="autoBtn" aria-label="自動旋轉" title="自動旋轉">Auto</button>
+        <button class="round" id="menuBtn" aria-label="設定" title="設定">⚙</button>
+      </div>
+    </div>
+  </main>
+  <footer class="bar">
+    <div class="pill"><span>餘額</span><b id="bal">0</b></div>
+    <div class="pill"><span>贏分</span><b id="roundWin">0</b></div>
+    <div class="stepper"><button id="betMinus" aria-label="降低投注">−</button><b id="betTxt">10</b><button id="betPlus" aria-label="提高投注">+</button></div>
+  </footer>
+</div>
+
+<div class="modal" id="mLeave"><div class="mbox narrow">
+  <h2>要離開遊戲嗎？</h2>
+  <p id="leaveMsg">離開後餘額會保留在這個瀏覽器裡。</p>
+  <div class="frow center"><button class="sm" id="leaveNo">取消</button><button class="sm on" id="leaveYes">離開</button></div>
+</div></div>
+<div class="home" id="home">
+  <div class="stars"></div>
+  <div class="homebox"><h1>九尾狐寶藏</h1><p>LineGame · 你已離開遊戲</p><button class="spin big" id="homeBack" aria-label="回到遊戲">回到遊戲</button><div class="tag">原創示範作品 · 虛擬點數，無任何真實金錢</div></div>
+</div>
+
+<div class="modal" id="mSet"><div class="mbox">
+  <div class="mh"><h2>設定</h2><button class="x" data-close>關閉</button></div>
+  <div class="tabs" id="tabs" role="tablist">
+    <button data-tab="p-set" class="on" role="tab">設定</button><button data-tab="p-info" role="tab">遊戲說明</button><button data-tab="p-hist" role="tab">歷史紀錄</button><button data-tab="p-sim" role="tab">RTP 模擬</button>
+  </div>
+
+  <section class="tp on" id="p-set">
+    <div class="srow"><span>音樂</span><input type="range" id="mVol" min="0" max="100" value="45" aria-label="音樂音量"><button class="sw on" id="swMusic" role="switch" aria-checked="true" aria-label="音樂開關"></button></div>
+    <div class="srow"><span>音效</span><input type="range" id="sVol" min="0" max="100" value="70" aria-label="音效音量"><button class="sw on" id="swSfx" role="switch" aria-checked="true" aria-label="音效開關"></button></div>
+    <div class="srow"><span>快速模式</span><span></span><button class="sw" id="swTurbo" role="switch" aria-checked="false" aria-label="快速模式開關"></button></div>
+    <div class="srow"><span>餘額</span><span></span><button class="sm" id="resetBal">重設為 <span data-rule="start"></span></button></div>
+    <p class="note">本頁為示範作品，所有點數皆為虛擬，無法兌換、無任何真實金錢。音樂與音效由瀏覽器即時合成，需要先點擊畫面才會發聲。</p>
+  </section>
+
+  <section class="tp" id="p-info">
+    <h3>基本玩法</h3>
+    <ul>
+      <li>5 軸 × 3 列，固定 <span data-rule="lines"></span> 條連線，總投注平均分配到每條線。</li>
+      <li>同一條線上，從最左邊第 1 軸起連續 3 個或以上相同符號即為獲勝；每條線只算最高的一組，各條線贏分相加。</li>
+      <li>WILD 只出現在第 2、3、4 軸，可替代任何一般符號；BONUS 會中斷連線。</li>
+      <li>BONUS 只出現在第 1、3、5 軸，出現 3 個觸發 <span data-rule="fsSpins"></span> 次免費旋轉。</li>
+      <li>狐火擴展：免費旋轉中，只要某軸出現 WILD，整軸都會變成 WILD。</li>
+      <li>免費旋轉中再出現 3 個 BONUS，追加 <span data-rule="fsRetrigger"></span> 次（每回合最多 <span data-rule="fsMax"></span> 次）。</li>
+      <li>單回合最高贏分為投注的 <span data-rule="cap"></span> 倍，達到即結束該回合。</li>
+      <li>空白鍵可快速旋轉。</li>
+    </ul>
+    <h3>連線圖</h3>
+    <div class="linemap" id="lineMap"></div>
+    <h3>賠付表（單位：單線投注倍數，單線投注 = 總投注 ÷ <span data-rule="lines"></span>）</h3>
+    <div class="scroll-x"><table id="payTbl"></table></div>
+    <p class="note">理論回報率（RTP）約 96%，由 Node 模擬 3,000 萬局估算，仍有隨機誤差，並非保證。</p>
+  </section>
+
+  <section class="tp" id="p-hist">
+    <table><thead><tr><th>時間</th><th>投注</th><th>贏分</th><th>倍數</th><th>備註</th></tr></thead><tbody id="hist"></tbody></table>
+    <p class="note" id="histEmpty">還沒有紀錄，旋轉後會出現在這裡（只保留最近 <span data-rule="histMax"></span> 局）。</p>
+  </section>
+
+  <section class="tp" id="p-sim">
+    <p>使用與遊戲相同的引擎與賠付表，在你的瀏覽器內快速模擬多局並統計。種子與局數相同，結果就會相同。</p>
+    <div class="frow">
+      <label>局數 <select id="simN"><option value="100000">10 萬</option><option value="500000" selected>50 萬</option><option value="2000000">200 萬</option></select></label>
+      <label>種子 <input type="number" id="simSeed" value="2026"></label>
+      <button class="sm on" id="simRun">開始模擬</button>
+    </div>
+    <div class="simout" id="simOut">尚未執行</div>
+    <p class="note">結果最後一行的「統計誤差」就是這次模擬 RTP 的可信範圍；局數越多越準，要更精確請改用 Node 腳本。</p>
+  </section>
+</div></div>
+
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

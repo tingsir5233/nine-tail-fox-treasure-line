@@ -1,0 +1,465 @@
+/* 九尾狐寶藏 LineGame — 網頁介面。遊戲數學全在 engine.js（window.SlotEngine），這裡只負責畫面、音訊與存檔。 */
+(function () {
+  'use strict';
+
+  const E = window.SlotEngine;
+  const CFG = E.DEFAULT;
+  const { N, ROWS, COLS, WILD, BONUS, LINES } = E;
+  const $ = id => document.getElementById(id);
+
+  /* ================= 設定（介面層） ================= */
+  const BETS = [1, 2, 3, 5, 10, 20, 50, 100, 200, 500];
+  const DEFAULT_BET_INDEX = 4;    // 預設投注 10
+  const START_BALANCE = 100000;
+  const HIST_MAX = 20;            // 歷史紀錄保留局數
+  const BIG_WIN = 50, MEGA_WIN = 200; // 大獎 / 超級大獎門檻（投注倍數）
+  const TURBO_SPEED = 0.3;        // 快速模式下等待時間倍率
+  const STORE_KEY = { game: 'foxslot-line', audio: 'foxaudio' };
+  const lineColor = i => `hsl(${(i * 47) % 360} 90% 62%)`; // 每條連線的顏色
+
+  // 符號外觀，索引對應 engine.js 的符號 id：svg 指向 index.html 裡的 <symbol>，emoji 用漸層底色
+  const SYMBOL_VIEW = {
+    0: { svg: 's0' }, 1: { svg: 's1' }, 2: { svg: 's2' }, 3: { svg: 's3' },
+    4: { emoji: '🦉', c1: '#3d5a80', c2: '#1b2a49' },
+    5: { emoji: '🐯', c1: '#e08a2b', c2: '#8a3d0a' },
+    6: { emoji: '🐲', c1: '#c0392b', c2: '#5c0f1a' },
+    7: { emoji: '🦊', c1: '#f08a3c', c2: '#8a2f0d' },
+    [WILD]: { svg: 'sW' },
+    [BONUS]: { svg: 'sB' },
+  };
+  E.SYMBOLS.forEach((s, id) => { if (!SYMBOL_VIEW[id]) console.warn('SYMBOL_VIEW 缺少符號外觀：', id, s.name); });
+
+  /* ================= 狀態 / 存檔 ================= */
+  const S = {
+    bal: START_BALANCE, bi: DEFAULT_BET_INDEX,
+    busy: false,      // 正在播放一局
+    autoOn: false,    // 自動旋轉進行中
+    auto: 0,          // 剩餘自動次數（Infinity = 無限）
+    stop: false,      // 要求停止自動旋轉
+    leave: false,     // 這局結束後離開
+    turbo: false, hist: [], rng: E.cryptoRng(),
+  };
+
+  function load(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
+  function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* 無痕模式等情況忽略 */ } }
+
+  const saved = load(STORE_KEY.game);
+  if (saved && typeof saved.bal === 'number') {
+    S.bal = saved.bal;
+    S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
+  }
+  function save() { store(STORE_KEY.game, { bal: S.bal, bi: S.bi }); }
+
+  const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
+  const round2 = n => Math.round(n * 100) / 100;
+  const sleep = ms => new Promise(r => setTimeout(r, S.turbo ? ms * TURBO_SPEED : ms));
+  const bet = () => BETS[S.bi];
+
+  /* ================= 盤面 ================= */
+  // 九條尾巴
+  $('tails').innerHTML = Array.from({ length: 9 }, (_, i) =>
+    `<ellipse cx="110" cy="132" rx="15" ry="86" transform="rotate(${-72 + i * 18} 110 232)" fill="url(#gTail)" stroke="#fff0da" stroke-width="1.5"/>`).join('');
+  $('lineCount').textContent = LINES.length;
+
+  function symHtml(s) {
+    const v = SYMBOL_VIEW[s];
+    return v.svg ? `<svg viewBox="0 0 100 100"><use href="#${v.svg}"/></svg>` : v.emoji;
+  }
+  function setTile(cell, s) {
+    const t = cell.firstChild, v = SYMBOL_VIEW[s];
+    t.className = 'tile' + (v.emoji ? ' emo' : '');
+    if (v.emoji) { t.style.setProperty('--c1', v.c1); t.style.setProperty('--c2', v.c2); }
+    else { t.style.removeProperty('--c1'); t.style.removeProperty('--c2'); }
+    t.innerHTML = symHtml(s);
+  }
+
+  const cells = [];
+  for (let i = 0; i < N; i++) {
+    const c = document.createElement('div');
+    c.className = 'cell';
+    c.innerHTML = '<div class="tile"></div>';
+    $('grid').appendChild(c);
+    cells.push(c);
+    setTile(c, [7, 4, 0, 5, 6][(i + ((i / COLS) | 0)) % 5]); // 開場展示盤面
+  }
+
+  function drop(el, rows, delay) {
+    el.style.transition = 'none';
+    el.style.transform = `translateY(${-rows * 105}%)`;
+    el.style.opacity = '0';
+    void el.offsetWidth; // 強制 reflow，讓下面的 transition 生效
+    el.style.transition = `transform ${S.turbo ? 0.12 : 0.38}s cubic-bezier(.3,1.2,.5,1) ${delay}s,opacity .15s ${delay}s`;
+    el.style.transform = 'translateY(0)';
+    el.style.opacity = '1';
+  }
+  const REEL_DELAY = 0.09; // 每軸依序停下的間隔（秒）
+  const REEL_STOP_MS = 800; // 全部軸停好所需時間（0.38 秒落下 + 4 × 0.09 秒間隔，再留一點餘裕）
+  // 轉軸：每一軸整軸從上方落下，由左到右依序停
+  function spinReels(g) {
+    clearWins();
+    for (let i = 0; i < N; i++) {
+      cells[i].className = 'cell';
+      setTile(cells[i], g[i]);
+      drop(cells[i], ROWS, (i % COLS) * (S.turbo ? REEL_DELAY / 3 : REEL_DELAY));
+    }
+  }
+
+  /* 連線顯示 */
+  const linesSvg = $('lines');
+  // 用版面位置（offsetLeft/Top，不受掉落動畫的 transform 影響），座標系與 .board 內框一致
+  function cellCenter(i) {
+    const el = cells[i];
+    return `${el.offsetLeft + el.offsetWidth / 2},${el.offsetTop + el.offsetHeight / 2}`;
+  }
+  function showWins(wins) {
+    const board = $('board'), hit = new Set();
+    linesSvg.setAttribute('viewBox', `0 0 ${board.clientWidth} ${board.clientHeight}`);
+    linesSvg.innerHTML = wins.map(w => {
+      w.cells.forEach(i => hit.add(i));
+      const pts = LINES[w.line].map((r, c) => cellCenter(r * COLS + c)).join(' ');
+      return `<polyline points="${pts}" stroke="${lineColor(w.line)}"/>`;
+    }).join('');
+    cells.forEach((el, i) => { el.classList.toggle('win', hit.has(i)); el.classList.toggle('dim', !hit.has(i)); });
+  }
+  function clearWins() {
+    linesSvg.innerHTML = '';
+    cells.forEach(el => el.classList.remove('win', 'dim'));
+  }
+
+  /* ================= 介面更新 ================= */
+  function ui() {
+    $('bal').textContent = fmt(S.bal);
+    $('betTxt').textContent = fmt(bet());
+    $('betMinus').disabled = S.busy || S.bi === 0;
+    $('betPlus').disabled = S.busy || S.bi === BETS.length - 1;
+    $('spin').disabled = S.busy || S.bal < bet();
+    const ab = $('autoBtn'), running = S.autoOn && !S.stop;
+    const left = S.auto === Infinity ? '∞' : S.auto + (S.busy ? 1 : 0);
+    ab.classList.toggle('on', running);
+    ab.innerHTML = 'Auto' + (running ? `<small>${left}</small>` : '');
+    ab.disabled = S.autoOn ? false : (S.busy || S.bal < bet());
+    $('turbo').classList.toggle('on', S.turbo);
+  }
+
+  function renderHist() {
+    $('hist').innerHTML = S.hist.map(r =>
+      `<tr><td>${r.t}</td><td>${fmt(r.bet)}</td><td class="${r.win > 0 ? 'w' : ''}">${fmt(r.win)}</td><td>${(r.win / r.bet).toFixed(2)}×</td><td>${r.note}</td></tr>`).join('');
+    $('histEmpty').style.display = S.hist.length ? 'none' : 'block';
+  }
+
+  function banner(html, ms) {
+    const b = $('banner');
+    b.innerHTML = html;
+    b.classList.add('show');
+    return sleep(ms).then(() => b.classList.remove('show'));
+  }
+
+  function floatText(idx, txt) {
+    const b = $('board'), r = cells[idx].getBoundingClientRect(), br = b.getBoundingClientRect();
+    const f = document.createElement('div');
+    f.className = 'float';
+    f.textContent = txt;
+    f.style.left = (r.left - br.left + r.width / 2) + 'px';
+    f.style.top = (r.top - br.top + r.height / 2) + 'px';
+    b.appendChild(f);
+    setTimeout(() => f.remove(), 1200);
+  }
+
+  function fsbar(text) {
+    $('fsbar').textContent = text || '';
+    $('fsbar').classList.toggle('on', !!text);
+  }
+
+  /* ================= 播放一局 ================= */
+  // 引擎一次算完整局，這裡依 steps 逐步播放動畫
+  const STEP_PLAYERS = {
+    async spin(st) {
+      if (st.free) fsbar(`免費旋轉 ${st.index} / ${st.total}`);
+      spinReels(st.grid);
+      sfx('spin');
+      await sleep(REEL_STOP_MS); // 等最後一軸停好
+      if (st.grid.includes(BONUS)) { sfx('pop'); }
+    },
+    async expand(st) {
+      sfx('wild');
+      for (const c of st.reels) {
+        for (let r = 0; r < ROWS; r++) {
+          const i = r * COLS + c;
+          setTile(cells[i], WILD);
+          cells[i].classList.remove('spawn'); void cells[i].offsetWidth; cells[i].classList.add('spawn');
+        }
+        await sleep(160);
+      }
+      await sleep(300);
+    },
+    async win(st, ctx) {
+      showWins(st.wins);
+      st.wins.forEach(w => floatText(w.cells[w.cells.length - 1], '+' + fmt(round2(w.pay * ctx.bet))));
+      sfx('win', Math.min(4, st.wins.length));
+      ctx.shown += st.stepWin;
+      $('roundWin').textContent = fmt(round2(ctx.shown * ctx.bet));
+      await sleep(1000);
+      clearWins();
+    },
+    async freeStart(st) {
+      sfx('bonus');
+      await banner(`免費旋轉 ×${st.spins}<small>狐火擴展：WILD 會佔滿整軸</small>`, 1500);
+      fsbar(`免費旋轉 0 / ${st.spins}`);
+    },
+    async retrigger(st) {
+      sfx('bonus');
+      await banner(`追加免費旋轉 +${st.add}<small>共 ${st.total} 次</small>`, 1200);
+    },
+  };
+
+  async function play() {
+    if (S.busy || S.bal < bet()) return;
+    S.busy = true;
+    const B = bet();
+    S.bal = round2(S.bal - B);
+    save(); ui();
+
+    const round = E.playRound(S.rng, CFG, true);
+    const ctx = { bet: B, shown: 0 };
+    actx();
+    $('roundWin').textContent = '0';
+    fsbar(null);
+    for (const st of round.steps) await STEP_PLAYERS[st.type](st, ctx);
+
+    const win = round2(round.win * B);
+    S.bal = round2(S.bal + win);
+    save();
+    const note = [];
+    if (round.freeSpins) note.push(`免費旋轉 ${round.freeSpins} 次`);
+    if (round.capped) note.push(`達上限 ${fmt(CFG.cap)}×`);
+    S.hist.unshift({ t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win, note: note.join('、') || '—' });
+    S.hist.length = Math.min(S.hist.length, HIST_MAX);
+    renderHist();
+    $('roundWin').textContent = fmt(win);
+    fsbar(null);
+    if (win >= B * BIG_WIN) {
+      sfx('big');
+      await banner(`${win >= B * MEGA_WIN ? '超級大獎' : '大獎'}<small>+${fmt(win)}（${(win / B).toFixed(1)}×）</small>`, 1600);
+    }
+    S.busy = false; ui();
+    if (S.leave && !S.autoOn) goHome();
+  }
+
+  async function autoLoop() {
+    S.autoOn = true; S.stop = false; ui();
+    while (S.auto > 0 && S.bal >= bet() && !S.stop) {
+      S.auto--; ui();
+      await play();
+      if (S.leave) break;
+      await sleep(350);
+    }
+    S.auto = 0; S.stop = false; S.autoOn = false; ui();
+    if (S.leave) goHome();
+  }
+
+  /* ================= 主畫面按鈕 ================= */
+  const autopop = $('autopop'), mLeave = $('mLeave'), mSet = $('mSet'), home = $('home');
+
+  $('spin').onclick = () => play();
+  $('betMinus').onclick = () => { if (S.bi > 0) { S.bi--; save(); ui(); } };
+  $('betPlus').onclick = () => { if (S.bi < BETS.length - 1) { S.bi++; save(); ui(); } };
+  $('turbo').onclick = () => { S.turbo = !S.turbo; ui(); setSw($('swTurbo'), S.turbo); };
+
+  $('autoBtn').onclick = e => {
+    e.stopPropagation();
+    if (S.autoOn) { S.stop = true; S.auto = 0; ui(); return; }
+    if (S.busy || S.bal < bet()) return;
+    autopop.classList.toggle('show');
+  };
+  autopop.addEventListener('click', e => {
+    const n = e.target.dataset && e.target.dataset.n;
+    if (n == null) return;
+    autopop.classList.remove('show');
+    if (S.busy || S.autoOn || S.bal < bet()) return;
+    actx();
+    S.auto = +n < 0 ? Infinity : +n;
+    autoLoop();
+  });
+  document.addEventListener('click', e => { if (!autopop.contains(e.target)) autopop.classList.remove('show'); });
+
+  /* 返回 / 離開 */
+  $('backBtn').onclick = e => {
+    e.stopPropagation();
+    autopop.classList.remove('show');
+    $('leaveMsg').textContent = (S.busy || S.autoOn) ? '目前這局結算完畢後會自動離開，自動旋轉也會停止。' : '離開後餘額會保留在這個瀏覽器裡。';
+    mLeave.classList.add('show');
+  };
+  $('leaveNo').onclick = () => mLeave.classList.remove('show');
+  $('leaveYes').onclick = () => {
+    mLeave.classList.remove('show');
+    if (S.busy || S.autoOn) { S.leave = true; S.stop = true; S.auto = 0; ui(); return; }
+    goHome();
+  };
+  function goHome() { S.leave = false; stopMusic(); home.classList.add('show'); }
+  $('homeBack').onclick = () => { home.classList.remove('show'); actx(); if (AU.music) startMusic(); };
+
+  /* 鍵盤：空白鍵旋轉、Esc 關閉彈窗 */
+  const anyOverlay = () => [mSet, mLeave, home].some(el => el.classList.contains('show'));
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space' && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(e.target.tagName) && !anyOverlay()) {
+      e.preventDefault();
+      if (!S.busy) play();
+    } else if (e.code === 'Escape') {
+      mSet.classList.remove('show'); mLeave.classList.remove('show'); autopop.classList.remove('show');
+    }
+  });
+
+  /* ================= 音訊（WebAudio 即時合成，不需任何音檔） ================= */
+  const AU = { ctx: null, mG: null, sG: null, music: true, sfx: true, mv: 0.45, sv: 0.7, step: 0, timer: null };
+  const savedAudio = load(STORE_KEY.audio);
+  if (savedAudio) {
+    AU.music = savedAudio.music !== false;
+    AU.sfx = savedAudio.sfx !== false;
+    if (typeof savedAudio.mv === 'number') AU.mv = savedAudio.mv;
+    if (typeof savedAudio.sv === 'number') AU.sv = savedAudio.sv;
+  }
+  const saveAU = () => store(STORE_KEY.audio, { music: AU.music, sfx: AU.sfx, mv: AU.mv, sv: AU.sv });
+
+  // 取得（必要時建立/喚醒）AudioContext；瀏覽器需使用者操作後才能發聲
+  function actx() {
+    try {
+      if (!AU.ctx) {
+        const C = window.AudioContext || window.webkitAudioContext;
+        if (!C) return null;
+        AU.ctx = new C();
+        AU.mG = AU.ctx.createGain(); AU.sG = AU.ctx.createGain();
+        AU.mG.connect(AU.ctx.destination); AU.sG.connect(AU.ctx.destination);
+        applyVol();
+      }
+      if (AU.ctx.state === 'suspended') AU.ctx.resume();
+      return AU.ctx;
+    } catch (e) { return null; }
+  }
+  function applyVol() {
+    if (!AU.ctx) return;
+    AU.mG.gain.value = AU.music ? AU.mv * 0.22 : 0;
+    AU.sG.gain.value = AU.sfx ? AU.sv * 0.6 : 0;
+  }
+  function tone(dest, f, t0, dur, type, vol, slideTo) {
+    const c = AU.ctx, o = c.createOscillator(), g = c.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(f, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol || 0.3, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(dest);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  }
+
+  const PENT = [261.6, 293.7, 329.6, 392, 440, 523.3, 587.3, 659.3, 784]; // 五聲音階
+  const SFX = {
+    spin:  (d, t) => tone(d, 180, t, 0.18, 'triangle', 0.25, 420),
+    win:   (d, t, n) => { const k = Math.min(4, Math.max(1, n || 1)); for (let i = 0; i < k; i++) tone(d, PENT[Math.min(8, 2 + i * 2)], t + i * 0.07, 0.28, 'triangle', 0.28); },
+    pop:   (d, t) => tone(d, 520, t, 0.12, 'square', 0.12, 180),
+    wild:  (d, t) => { for (let j = 0; j < 4; j++) tone(d, PENT[4 + j] * 1.5, t + j * 0.05, 0.22, 'sine', 0.22); },
+    bonus: (d, t) => [0, 2, 4, 5, 7].forEach((x, i) => tone(d, PENT[x], t + i * 0.12, 0.4, 'triangle', 0.3)),
+    big:   (d, t) => [0, 2, 4, 6, 8, 6, 8].forEach((x, i) => { tone(d, PENT[x], t + i * 0.1, 0.45, 'triangle', 0.3); tone(d, PENT[x] / 2, t + i * 0.1, 0.45, 'sine', 0.2); }),
+  };
+  function sfx(kind, n) {
+    if (!AU.sfx || !actx()) return;
+    SFX[kind](AU.sG, AU.ctx.currentTime + 0.01, n);
+  }
+
+  const CHORDS = [[0, 2, 4], [3, 5, 7], [1, 4, 6], [0, 3, 5]];
+  function musicTick() {
+    if (!AU.music || !AU.ctx) return;
+    const t = AU.ctx.currentTime + 0.05, st = AU.step++, ch = CHORDS[((st / 8) | 0) % 4];
+    tone(AU.mG, PENT[ch[(st * 2 + ((st / 4) | 0)) % 3]], t, 0.9, 'triangle', 0.5);
+    if (st % 8 === 0) { // 每小節一個低音和弦
+      tone(AU.mG, PENT[ch[0]] / 2, t, 3.2, 'sine', 0.6);
+      tone(AU.mG, PENT[ch[2]] / 2, t, 3.2, 'sine', 0.35);
+    }
+  }
+  function startMusic() { if (AU.timer || !AU.music || !actx()) return; AU.timer = setInterval(musicTick, 420); musicTick(); }
+  function stopMusic() { if (AU.timer) { clearInterval(AU.timer); AU.timer = null; } }
+  function syncAudio() { applyVol(); if (AU.music) startMusic(); else stopMusic(); }
+  document.addEventListener('pointerdown', () => { if (AU.music) startMusic(); }, { once: true });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopMusic(); else if (AU.music && AU.ctx) startMusic(); });
+
+  /* ================= 設定面板 ================= */
+  function setSw(btn, on) { btn.classList.toggle('on', !!on); btn.setAttribute('aria-checked', on ? 'true' : 'false'); }
+  function syncSettings() {
+    setSw($('swMusic'), AU.music); setSw($('swSfx'), AU.sfx); setSw($('swTurbo'), S.turbo);
+    $('mVol').value = Math.round(AU.mv * 100);
+    $('sVol').value = Math.round(AU.sv * 100);
+  }
+  function showTab(id) {
+    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === id));
+    document.querySelectorAll('.tp').forEach(p => p.classList.toggle('on', p.id === id));
+  }
+  $('menuBtn').onclick = () => { syncSettings(); renderHist(); showTab('p-set'); mSet.classList.add('show'); };
+  $('tabs').addEventListener('click', e => { const t = e.target.dataset && e.target.dataset.tab; if (t) showTab(t); });
+  $('swMusic').onclick = () => { AU.music = !AU.music; saveAU(); syncSettings(); actx(); syncAudio(); };
+  $('swSfx').onclick = () => { AU.sfx = !AU.sfx; saveAU(); syncSettings(); actx(); applyVol(); sfx('win', 2); };
+  $('swTurbo').onclick = () => { S.turbo = !S.turbo; syncSettings(); ui(); };
+  $('mVol').oninput = function () { AU.mv = this.value / 100; saveAU(); actx(); applyVol(); if (AU.music) startMusic(); };
+  $('sVol').oninput = function () { AU.sv = this.value / 100; saveAU(); actx(); applyVol(); };
+  $('sVol').onchange = () => sfx('win', 2);
+  $('resetBal').onclick = () => { if (!S.busy) { S.bal = START_BALANCE; save(); ui(); } };
+  document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('.modal').classList.remove('show'); });
+  [mSet, mLeave].forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
+
+  /* ================= 遊戲說明：數字直接取自設定，改參數不必改文案 ================= */
+  const RULE_TEXT = {
+    start: fmt(START_BALANCE),
+    lines: LINES.length,
+    fsSpins: E.lookupCount(CFG.fsSpins, Infinity),
+    fsRetrigger: E.lookupCount(CFG.fsRetrigger, Infinity),
+    fsMax: CFG.fsMax,
+    cap: fmt(CFG.cap),
+    histMax: HIST_MAX,
+  };
+  document.querySelectorAll('[data-rule]').forEach(el => { el.textContent = RULE_TEXT[el.dataset.rule]; });
+
+  // 連線圖
+  $('lineMap').innerHTML = LINES.map((rows, i) => {
+    const dots = rows.map((_, c) => [0, 1, 2].map(r => `<circle cx="${c * 10 + 5}" cy="${r * 10 + 5}" r="1.6" fill="#45507a"/>`).join('')).join('');
+    const pts = rows.map((r, c) => `${c * 10 + 5},${r * 10 + 5}`).join(' ');
+    return `<figure><svg viewBox="0 0 50 30">${dots}<polyline points="${pts}" fill="none" stroke="${lineColor(i)}" stroke-width="2.2" stroke-linejoin="round"/></svg>第 ${i + 1} 線</figure>`;
+  }).join('');
+
+  // 賠付表（高賠符號在上）
+  (function renderPayTable() {
+    let h = '<tr><th>符號</th>';
+    for (let n = E.PAY_MIN; n <= COLS; n++) h += `<th>${n} 連</th>`;
+    h += '</tr>';
+    for (let id = E.SYMBOLS.length - 1; id >= 0; id--) {
+      const v = SYMBOL_VIEW[id], sym = E.SYMBOLS[id];
+      h += `<tr><td><span class="symi${v.emoji ? ' emo' : ''}">${symHtml(id)}</span>${sym.name}</td>`;
+      h += sym.pay.map(p => `<td>${fmt(p)}</td>`).join('') + '</tr>';
+    }
+    $('payTbl').innerHTML = h;
+  })();
+
+  /* ================= RTP 模擬 ================= */
+  $('simRun').onclick = function () {
+    const n = +$('simN').value, seed = +$('simSeed').value || 1, rng = E.makeRng(seed);
+    const out = $('simOut'), btn = this, st = E.createStats(), t0 = performance.now();
+    btn.disabled = true;
+    (function chunk() {
+      const end = Math.min(n, st.spins + 20000);
+      while (st.spins < end) E.addStats(st, E.playRound(rng, CFG, false));
+      const s = E.summarize(st), p = x => x.toFixed(2) + '%';
+      out.textContent = [
+        `進度 ${fmt(s.spins)} / ${fmt(n)}`,
+        `RTP：${p(s.RTP)}（主遊戲 ${p(s.baseRTP)} + 免費旋轉 ${p(s.freeRTP)}）`,
+        `中獎頻率：${p(s.hitFreq)}`,
+        `免費旋轉觸發：${isFinite(s.bonusEvery) ? `約每 ${s.bonusEvery} 局一次` : '尚未觸發'}`,
+        `最高贏分：${s.maxWin.toFixed(1)}× 投注`,
+        `單局標準差：${s.stdev.toFixed(2)}`,
+        `統計誤差（RTP）：±${(1.96 * s.stderrRTP).toFixed(2)}%（95% 信賴區間）`,
+        `種子：${seed}　耗時：${((performance.now() - t0) / 1000).toFixed(1)} 秒`,
+      ].join('\n');
+      if (st.spins < n) setTimeout(chunk, 0); else btn.disabled = false;
+    })();
+  };
+
+  renderHist();
+  ui();
+})();
