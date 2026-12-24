@@ -12,7 +12,7 @@
   const DEFAULT_BET_INDEX = 4;    // 預設投注 10
   const START_BALANCE = 100000;
   const HIST_MAX = 20;            // 歷史紀錄保留局數
-  const BIG_WIN = 50, MEGA_WIN = 200; // 大獎 / 超級大獎門檻（投注倍數）
+  const BIG_WIN = 50, MEGA_WIN = 200, EPIC_WIN = 500; // 大獎 / 超級大獎 / 史詩大獎門檻（投注倍數）
   const TURBO_SPEED = 0.3;        // 快速模式下等待時間倍率
   const STORE_KEY = { game: 'foxslot-line', audio: 'foxaudio' };
   // 連線設定：ws-config.js（正式上線）或網址 ?ws=（開發）；兩者都沒有＝離線示範模式
@@ -53,12 +53,21 @@
   else if (saved && typeof saved.bal === 'number') {
     S.bal = saved.bal;
     S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
+    if (Array.isArray(saved.hist)) S.hist = saved.hist.slice(0, HIST_MAX);
+    // 上次在播放中關掉或重整：扣注已存檔，這裡補發該局贏分並補記一筆紀錄
+    const p = saved.pend;
+    if (p && typeof p.win === 'number' && p.win >= 0 && p.row) {
+      S.bal = Math.round((S.bal + p.win) * 100) / 100;
+      S.hist.unshift(p.row); S.hist.length = Math.min(S.hist.length, HIST_MAX);
+      S.resumed = p;
+    }
   }
-  function save() { store(STORE_KEY.game, ONLINE ? { bi: S.bi } : { bal: S.bal, bi: S.bi }); }
+  function save() { store(STORE_KEY.game, ONLINE ? { bi: S.bi } : { bal: S.bal, bi: S.bi, hist: S.hist, pend: S.pend || null }); }
 
   const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
   const round2 = n => Math.round(n * 100) / 100;
-  const sleep = ms => new Promise(r => setTimeout(r, S.turbo ? ms * TURBO_SPEED : ms));
+  // 快速模式，或玩家點盤面要求加速（S.hurry，只到本局結束）時，等待時間縮短
+  const sleep = ms => new Promise(r => setTimeout(r, S.turbo || S.hurry ? ms * TURBO_SPEED : ms));
   const bet = () => BETS[S.bi];
 
   /* ================= 盤面 ================= */
@@ -101,13 +110,40 @@
   const REEL_DELAY = 0.09; // 每軸依序停下的間隔（秒）
   const REEL_STOP_MS = 800; // 全部軸停好所需時間（0.38 秒落下 + 4 × 0.09 秒間隔，再留一點餘裕）
   // 轉軸：每一軸整軸從上方落下，由左到右依序停
+  // 免費旋轉門檻：觸發所需的最少 BONUS 數（設定裡最小的 key）
+  const FS_NEED = Math.min(...Object.keys(CFG.fsSpins).map(Number));
+  // 期待感：在還沒停的那一軸上蓋一條發光、往下捲動的光帶（看起來像高速轉動中）
+  function teaseGlow(c) {
+    const grid = $('grid'), board = $('board'), gr = grid.getBoundingClientRect(), br = board.getBoundingClientRect();
+    const gap = parseFloat(getComputedStyle(grid).columnGap) || 0, w = (gr.width - gap * (COLS - 1)) / COLS;
+    const el = document.createElement('div');
+    el.className = 'reeltease';
+    Object.assign(el.style, { left: (gr.left - br.left - board.clientLeft + c * (w + gap)) + 'px', top: (gr.top - br.top - board.clientTop) + 'px', width: w + 'px', height: gr.height + 'px' });
+    board.appendChild(el);
+    return el;
+  }
+  /* 轉軸。已經出現「門檻減一」個 BONUS 時，後面每一軸多轉一下並發光（期待感），回傳多花的毫秒數 */
   function spinReels(g) {
     clearWins();
-    for (let i = 0; i < N; i++) {
-      cells[i].className = 'cell';
-      setTile(cells[i], g[i]);
-      drop(cells[i], ROWS, (i % COLS) * (S.turbo ? REEL_DELAY / 3 : REEL_DELAY));
+    const step = S.turbo ? REEL_DELAY / 3 : REEL_DELAY, tease = S.turbo || S.hurry ? 0.25 : 0.7;
+    let seen = 0, extra = 0;
+    for (let c = 0; c < COLS; c++) {
+      const anticipate = seen >= FS_NEED - 1;
+      if (anticipate) extra += tease;
+      for (let r = 0; r < ROWS; r++) {
+        const i = r * COLS + c;
+        cells[i].className = anticipate ? 'cell antic' : 'cell';
+        setTile(cells[i], g[i]);
+        drop(cells[i], ROWS, c * step + extra);
+        if (g[i] === BONUS) seen++;
+      }
+      if (anticipate) {
+        const done = (c * step + extra + 0.4) * 1000, glow = teaseGlow(c);
+        setTimeout(() => sfx('tease'), (c * step + extra - tease) * 1000);
+        setTimeout(() => { glow.remove(); for (let r = 0; r < ROWS; r++) cells[r * COLS + c].classList.remove('antic'); }, done);
+      }
     }
+    return extra * 1000;
   }
 
   /* 連線顯示 */
@@ -119,7 +155,7 @@
   }
   function showWins(wins) {
     const board = $('board'), hit = new Set();
-    linesSvg.setAttribute('viewBox', `0 0 ${board.clientWidth} ${board.clientHeight}`);
+    linesSvg.setAttribute('viewBox', `0 0 ${$('grid').clientWidth} ${$('grid').clientHeight}`); // 連線層與盤面格子同一個座標系
     linesSvg.innerHTML = wins.map(w => {
       w.cells.forEach(i => hit.add(i));
       const pts = LINES[w.line].map((r, c) => cellCenter(r * COLS + c)).join(' ');
@@ -128,12 +164,61 @@
     cells.forEach((el, i) => { el.classList.toggle('win', hit.has(i)); el.classList.toggle('dim', !hit.has(i)); });
   }
   function clearWins() {
+    stopKeep();
     linesSvg.innerHTML = '';
     cells.forEach(el => el.classList.remove('win', 'dim'));
   }
 
+  /* 結算後保留中獎連線：全部連線留在盤面上；兩條以上時每 1.4 秒輪播一條，標出「第 N 線・M 連 +贏分」。
+   * 只加框和連線，不改符號本身（不壓暗、不縮放），下一次旋轉時清掉。 */
+  /* 中獎說明放哪裡：手機橫式盤面上下沒空間，改放進「贏分」框；其他畫面放在盤面邊緣 */
+  const LANDSCAPE = matchMedia('(max-height:520px) and (orientation:landscape)');
+  function tagHost() { return LANDSCAPE.matches ? $('winBox') : $('board'); }
+  LANDSCAPE.addEventListener('change', () => { const t = $('wintag'); if (t) tagHost().appendChild(t); });
+  let keepTimer = 0;
+  function stopKeep() {
+    clearInterval(keepTimer); keepTimer = 0;
+    cells.forEach(el => el.classList.remove('keep'));
+    const t = $('wintag'); if (t) t.remove();
+  }
+  function keepWins(wins, B) {
+    stopKeep();
+    if (!wins || !wins.length) return;
+    $('lines').setAttribute('viewBox', `0 0 ${$('grid').clientWidth} ${$('grid').clientHeight}`);
+    $('lines').innerHTML = wins.map((w, k) =>
+      `<polyline data-k="${k}" class="kept" points="${LINES[w.line].map((r, c) => cellCenter(r * COLS + c)).join(' ')}" stroke="${lineColor(w.line)}"/>`).join('');
+    const tag = document.createElement('div');
+    tag.id = 'wintag'; tag.className = 'wintag'; tag.setAttribute('role', 'status');
+    tagHost().appendChild(tag);
+    let k = wins.length > 1 ? -1 : 0;
+    const show = () => {
+      const solo = k >= 0 ? wins[k] : null;
+      $('lines').classList.toggle('solo', !!solo);
+      $('lines').querySelectorAll('polyline').forEach(p => p.classList.toggle('on', solo !== null && +p.dataset.k === k));
+      const hit = new Set((solo ? [solo] : wins).flatMap(w => w.cells));
+      cells.forEach((el, i) => el.classList.toggle('keep', hit.has(i)));
+      tag.textContent = solo ? `第 ${solo.line + 1} 線・${(E.SYMBOLS[solo.sym] || { name: 'WILD' }).name} ${solo.n} 連 +${fmt(round2(solo.pay * B))}` : `${wins.length} 條連線 +${fmt(round2(wins.reduce((a, w) => a + w.pay, 0) * B))}`;
+      k = k + 1 >= wins.length ? (wins.length > 1 ? -1 : 0) : k + 1;
+    };
+    show();
+    if (wins.length > 1) keepTimer = setInterval(show, 1400);
+  }
+
   /* ================= 介面更新 ================= */
+  const PAY_UNIT = 1 / LINES.length;   // 賠付表倍數 × 投注 × PAY_UNIT = 實際贏分
+  function payAtBet() {
+    document.querySelectorAll('#payTbl td[data-pay]').forEach(td => { const m = +td.dataset.pay * PAY_UNIT; td.innerHTML = `${fmt(round2(m * bet()))}<small class="px">${fmt(round2(m * 100) / 100)}×</small>`; });
+    const n = $('payBetNote'); if (n) n.textContent = `下表是目前投注 ${fmt(bet())} 時的贏分金額，小字是總投注的倍數`;
+  }
+  const T0 = Date.now();
+  function sessLine() {
+    const now = new Date(), min = Math.floor((Date.now() - T0) / 60000), pl = S.sessPL || 0;
+    $('clock').textContent = `${now.toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false })}・已玩 ${min} 分・本次 ${pl > 0 ? '+' : ''}${fmt(pl)}`;
+  }
+  setInterval(sessLine, 15000);
   function ui() {
+    sessLine(); payAtBet();
+    $('poor').hidden = !(!S.busy && S.bal < bet() && S.bal >= BETS[0] && canPlay());
     $('bal').textContent = fmt(S.bal);
     $('betTxt').textContent = fmt(bet());
     $('betMinus').disabled = S.busy || S.bi === 0;
@@ -163,6 +248,29 @@
     if (big) coinBurst();
     return sleep(ms).then(() => { b.classList.remove('show', 'big'); });
   }
+  /* 大獎：橫幅內從 0 跳到最終贏分，跨過「超級」「史詩」門檻時換字、再響一次；點盤面可直接跳到結果 */
+  const TIERS = [[EPIC_WIN, '史詩大獎'], [MEGA_WIN, '超級大獎'], [BIG_WIN, '大獎']];
+  async function bigWin(win, B) {
+    const b = $('banner');
+    b.innerHTML = '<span><span class="bt"></span><small></small></span>';
+    const bt = b.querySelector('.bt'), sm = b.querySelector('small');
+    b.classList.add('show', 'big');
+    const dur = S.turbo ? 700 : Math.min(4200, 1600 + 600 * TIERS.filter(t => win >= B * t[0]).length), t0 = performance.now();
+    let last = '';
+    await new Promise(done => {
+      const tick = now => {
+        const k = S.hurry ? 1 : Math.min(1, (now - t0) / dur);
+        const v = k >= 1 ? win : round2(win * (1 - Math.pow(1 - k, 2)));
+        const name = (TIERS.find(t => v >= B * t[0]) || TIERS[TIERS.length - 1])[1];
+        if (name !== last) { last = name; bt.textContent = name; sfx('big'); coinBurst(); b.classList.remove('pulse'); void b.offsetWidth; b.classList.add('pulse'); }
+        sm.textContent = `+${fmt(v)}（${(v / B).toFixed(1)}×）`;
+        if (k < 1) requestAnimationFrame(tick); else done();
+      };
+      requestAnimationFrame(tick);
+    });
+    await sleep(1100);
+    b.classList.remove('show', 'big', 'pulse');
+  }
   function coinBurst() {
     const box = $('coins');
     box.innerHTML = Array.from({ length: 36 }, () =>
@@ -177,7 +285,7 @@
     cancelAnimationFrame(winAnim);
     const from = winShown; winShown = v;
     box.classList.toggle('hot', v > 0);
-    if (!animate || v <= from || S.turbo) { el.textContent = fmt(v); return; }
+    if (!animate || v <= from || S.turbo || S.hurry) { el.textContent = fmt(v); return; }
     const t0 = performance.now(), dur = Math.min(900, 300 + (v - from) * 4);
     const tick = now => {
       const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
@@ -207,12 +315,19 @@
 
   /* ================= 播放一局 ================= */
   // 引擎一次算完整局，這裡依 steps 逐步播放動畫
+  function fsTxt(ctx) {   // 免費旋轉進度：第幾轉 / 共幾轉・本局累計贏分
+    const w = round2(ctx.shown * ctx.bet);
+    $('fsbar').textContent = `免費旋轉 ${ctx.fs[0]} / ${ctx.fs[1]}${w > 0 ? `・累計 +${fmt(w)}` : ''}`;
+    $('fsbar').classList.add('on');
+  }
   const STEP_PLAYERS = {
-    async spin(st) {
-      if (st.free) fsbar(`免費旋轉 ${st.index} / ${st.total}`);
-      spinReels(st.grid);
+    async spin(st, ctx) {
+      ctx.last = null;   // 新盤面：上一盤的中獎不再保留
+      if (st.free) { ctx.fs = [st.index, st.total]; fsTxt(ctx); }
+      const tease = spinReels(st.grid);
       sfx('spin');
       await sleep(REEL_STOP_MS); // 等最後一軸停好
+      if (tease) await new Promise(r => setTimeout(r, tease)); // 期待感多轉的時間
       if (st.grid.includes(BONUS)) { sfx('pop'); }
     },
     async expand(st) {
@@ -228,11 +343,13 @@
       await sleep(300);
     },
     async win(st, ctx) {
-      $('board').closest('.scene').classList.add('winning');
+      if (!ctx.low) $('board').closest('.scene').classList.add('winning');
       showWins(st.wins);
+      ctx.last = st.wins;
       st.wins.forEach(w => floatText(w.cells[w.cells.length - 1], '+' + fmt(round2(w.pay * ctx.bet))));
-      sfx('win', Math.min(4, st.wins.length));
+      sfx(ctx.low ? 'pop' : 'win', Math.min(4, st.wins.length));
       ctx.shown += st.stepWin;
+      if (ctx.fs) fsTxt(ctx);
       showWin(round2(ctx.shown * ctx.bet), true);
       await sleep(1000);
       clearWins();
@@ -253,7 +370,8 @@
     S.busy = true;
     const B = bet();
     S.bal = round2(S.bal - B);
-    save(); ui();
+    if (ONLINE) save();
+    ui();
     let res = null;
     if (ONLINE) {
       actx();
@@ -262,29 +380,48 @@
     }
 
     const round = res ? res.round : E.playRound(S.rng, CFG, true);
+    if (!res) {   // 單機模式：先記下本局結果，播放中重整也不會少發贏分
+      const w0 = round2(round.win * B);
+      S.pend = { win: w0, row: { t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win: w0, note: '重整後補發' } };
+      save();   // 扣注和本局結果一起存
+    }
     const ctx = { bet: B, shown: 0 };
+    ctx.low = (res ? res.win : round2(round.win * B)) < B;   // 贏回不到投注：照實顯示金額，但不放慶祝效果
+    S.hurry = false;
     actx();
+    clearWins();
     resetWin();
     fsbar(null);
     for (const st of round.steps) await STEP_PLAYERS[st.type](st, ctx);
 
     const win = res ? res.win : round2(round.win * B);
+    S.lastWin = win; S.lastFree = !!round.freeSpins; S.sessPL = round2((S.sessPL || 0) + win - B);
+    S.pend = null;
     S.bal = res ? res.balance : round2(S.bal + win);
-    save();
     const note = [];
     if (round.freeSpins) note.push(`免費旋轉 ${round.freeSpins} 次`);
     if (round.capped) note.push(`達上限 ${fmt(CFG.cap)}×`);
     S.hist.unshift({ t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win, note: note.join('、') || '—' });
     S.hist.length = Math.min(S.hist.length, HIST_MAX);
     renderHist();
+    save();   // 派彩和紀錄一起存
     showWin(win, false);
     if (win > 0) flashBal();
     fsbar(null);
     if (win >= B * BIG_WIN) {
-      sfx('big');
-      await banner(`${win >= B * MEGA_WIN ? '超級大獎' : '大獎'}<small>+${fmt(win)}（${(win / B).toFixed(1)}×）</small>`, 1900, true);
+      await bigWin(win, B);
+    } else if (round.freeSpins && win > 0) {
+      sfx('win', 3);
+      await banner(`免費旋轉結束<small>${round.freeSpins} 次共贏 +${fmt(win)}</small>`, 1600);
     }
     $('board').closest('.scene').classList.remove('winning');
+    keepWins(ctx.last, B);
+    if (!ctx.last && round.freeSpins && win > 0) {   // 最後一轉沒中：改留免費旋轉的總結
+      const t = document.createElement('div');
+      t.id = 'wintag'; t.className = 'wintag'; t.setAttribute('role', 'status');
+      t.textContent = `免費旋轉 ${round.freeSpins} 次・共 +${fmt(win)}`;
+      tagHost().appendChild(t);
+    }
     document.querySelectorAll('#board .float').forEach(f => f.remove()); // 回合結束時清掉還在淡出的分數
     S.busy = false; ui();
     if (S.leave && !S.autoOn) goHome();
@@ -292,10 +429,16 @@
 
   async function autoLoop() {
     S.autoOn = true; S.stop = false; ui();
+    const start = S.bal, loss = +$('apLoss').value, big = +$('apWin').value, onFs = $('apFs').checked;
     while (S.auto > 0 && S.bal >= bet() && !S.stop && canPlay()) {
       S.auto--; ui();
       await play();
       if (S.leave) break;
+      // 自動旋轉停止條件：停損、單次贏分上限、中免費旋轉
+      const why = loss && start - S.bal >= loss * bet() ? `已輸 ${fmt(round2(start - S.bal))}，達到停損`
+        : big && S.lastWin >= big * bet() ? `單次贏 ${fmt(S.lastWin)}，超過設定`
+        : onFs && S.lastFree ? '這局中了免費旋轉' : '';
+      if (why) { netNotice(`自動旋轉已停止：${why}`, 'ok', 3500); break; }
       await sleep(350);
     }
     S.auto = 0; S.stop = false; S.autoOn = false; ui();
@@ -431,6 +574,22 @@
   const autopop = $('autopop'), mLeave = $('mLeave'), mSet = $('mSet'), home = $('home');
 
   $('spin').onclick = () => play();
+  $('board').addEventListener('click', () => { if (S.busy) S.hurry = true; }); // 播放中點盤面：加速
+  const betpop = $('betpop');
+  function openBets() {
+    if (S.busy || S.autoOn) return;
+    betpop.innerHTML = BETS.map((v, i) => `<button data-bi="${i}" class="${i === S.bi ? 'on' : ''}" ${S.bal < v ? 'disabled' : ''}>${fmt(v)}</button>`).join('');
+    betpop.classList.toggle('show');
+  }
+  $('betTxt').onclick = e => { e.stopPropagation(); openBets(); };
+  $('betTxt').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openBets(); } };
+  betpop.addEventListener('click', e => {
+    e.stopPropagation();
+    const i = e.target.dataset && e.target.dataset.bi;
+    if (i == null) return;
+    S.bi = +i; save(); ui(); betpop.classList.remove('show');
+  });
+  document.addEventListener('click', () => betpop.classList.remove('show'));
   $('betMinus').onclick = () => { if (S.bi > 0) { S.bi--; save(); ui(); } };
   $('betPlus').onclick = () => { if (S.bi < BETS.length - 1) { S.bi++; save(); ui(); } };
   $('turbo').onclick = () => { S.turbo = !S.turbo; ui(); setSw($('swTurbo'), S.turbo); };
@@ -473,7 +632,7 @@
   document.addEventListener('keydown', e => {
     if (e.code === 'Space' && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(e.target.tagName) && !anyOverlay()) {
       e.preventDefault();
-      if (!S.busy) play();
+      if (!S.busy) play(); else S.hurry = true;   // 播放中再按：本局剩下的動畫加速
     } else if (e.code === 'Escape') {
       mSet.classList.remove('show'); mLeave.classList.remove('show'); autopop.classList.remove('show');
     }
@@ -524,6 +683,7 @@
 
   const PENT = [261.6, 293.7, 329.6, 392, 440, 523.3, 587.3, 659.3, 784]; // 五聲音階
   const SFX = {
+    tease: (d, t) => tone(d, 330, t, 0.6, 'sine', 0.2, 880),
     spin:  (d, t) => tone(d, 180, t, 0.18, 'triangle', 0.25, 420),
     win:   (d, t, n) => { const k = Math.min(4, Math.max(1, n || 1)); for (let i = 0; i < k; i++) tone(d, PENT[Math.min(8, 2 + i * 2)], t + i * 0.07, 0.28, 'triangle', 0.28); },
     pop:   (d, t) => tone(d, 520, t, 0.12, 'square', 0.12, 180),
@@ -606,9 +766,10 @@
     for (let id = E.SYMBOLS.length - 1; id >= 0; id--) {
       const v = SYMBOL_VIEW[id], sym = E.SYMBOLS[id];
       h += `<tr><td><span class="symi${v.emoji ? ' emo' : ''}">${symHtml(id)}</span>${sym.name}</td>`;
-      h += sym.pay.map(p => `<td>${fmt(p)}</td>`).join('') + '</tr>';
+      h += sym.pay.map(p => `<td data-pay="${p}">${fmt(p)}</td>`).join('') + '</tr>';
     }
     $('payTbl').innerHTML = h;
+    payAtBet();
   })();
 
   /* ================= RTP 模擬 ================= */
@@ -635,6 +796,7 @@
   };
 
   renderHist();
+  if (S.resumed) { save(); netNotice(`上一局已結算：投注 ${fmt(S.resumed.row.bet)}，贏分 ${fmt(S.resumed.win)}`, 'ok', 4000); S.resumed = null; }
   ui();
   if (ONLINE) goOnline();
 })();
