@@ -431,12 +431,13 @@
     S.autoOn = true; S.stop = false; ui();
     const start = S.bal, loss = +$('apLoss').value, big = +$('apWin').value, onFs = $('apFs').checked;
     while (S.auto > 0 && S.bal >= bet() && !S.stop && canPlay()) {
+      // 停損：再轉一局就可能輸超過設定時先停，保證不會超過
+      if (loss && start - S.bal + bet() > loss * bet()) { netNotice(`自動旋轉已停止：已輸 ${fmt(round2(start - S.bal))}，再轉一局會超過停損 ${fmt(loss * bet())}`, 'ok', 3500); break; }
       S.auto--; ui();
       await play();
       if (S.leave) break;
-      // 自動旋轉停止條件：停損、單次贏分上限、中免費旋轉
-      const why = loss && start - S.bal >= loss * bet() ? `已輸 ${fmt(round2(start - S.bal))}，達到停損`
-        : big && S.lastWin >= big * bet() ? `單次贏 ${fmt(S.lastWin)}，超過設定`
+      // 自動旋轉停止條件：單次贏分上限、中免費旋轉
+      const why = big && S.lastWin >= big * bet() ? `單次贏 ${fmt(S.lastWin)}，超過設定`
         : onFs && S.lastFree ? '這局中了免費旋轉' : '';
       if (why) { netNotice(`自動旋轉已停止：${why}`, 'ok', 3500); break; }
       await sleep(350);
