@@ -49,21 +49,35 @@
   function load(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* 無痕模式等情況忽略 */ } }
 
+  // 一筆遊戲紀錄的格式；存檔裡格式不對的紀錄直接略過，避免畫面壞掉
+  function okRow(r) {
+    return !!r && typeof r === 'object' && typeof r.t === 'string' && /^[0-9: ]{0,12}$/.test(r.t) && typeof r.bet === 'number' && r.bet > 0 &&
+      typeof r.win === 'number' && isFinite(r.win) && r.win >= 0 && typeof r.note === 'string' && !/[<>&"]/.test(r.note);
+  }
   if (ONLINE) STORE_KEY.game += '-online';
   const saved = load(STORE_KEY.game);
   if (ONLINE && saved) S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
-  else if (saved && typeof saved.bal === 'number') {
-    S.bal = saved.bal;
+  else if (saved && typeof saved.bal === 'number' && isFinite(saved.bal) && saved.bal >= 0 && saved.bal < 1e12) {   // 存檔被改壞（負數、超大數）就當沒有存檔
+    S.bal = Math.round(saved.bal * 100) / 100;
     S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
-    if (Array.isArray(saved.hist)) S.hist = saved.hist.slice(0, HIST_MAX);
+    if (Array.isArray(saved.hist)) S.hist = saved.hist.filter(okRow).slice(0, HIST_MAX);
     // 上次在播放中關掉或重整：扣注已存檔，這裡補發該局贏分並補記一筆紀錄
     const p = saved.pend;
-    if (p && typeof p.win === 'number' && p.win >= 0 && p.row) {
+    if (p && typeof p.win === 'number' && isFinite(p.win) && p.win >= 0 && okRow(p.row)) {
       S.bal = Math.round((S.bal + p.win) * 100) / 100;
       S.hist.unshift(p.row); S.hist.length = Math.min(S.hist.length, HIST_MAX);
       S.resumed = p;
     }
   }
+  // 同一個瀏覽器開了兩個分頁：另一個分頁存檔後，這邊跟著更新餘額與紀錄，避免舊資料蓋掉新結果
+  if (!ONLINE) window.addEventListener('storage', e => {
+    if (e.key !== STORE_KEY.game || !e.newValue) return;
+    let v; try { v = JSON.parse(e.newValue); } catch (x) { return; }
+    if (!v || typeof v.bal !== 'number' || !isFinite(v.bal) || v.bal < 0 || v.bal >= 1e12) return;
+    S.bal = v.bal;
+    if (Array.isArray(v.hist)) S.hist = v.hist.filter(okRow).slice(0, HIST_MAX);
+    if (!S.busy) { ui(); renderHist(); }
+  });
   function save() { store(STORE_KEY.game, ONLINE ? { bi: S.bi } : { bal: S.bal, bi: S.bi, hist: S.hist, pend: S.pend || null }); }
 
   const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
@@ -110,6 +124,10 @@
     el.style.opacity = '1';
   }
   const REEL_DELAY = 0.09; // 每軸依序停下的間隔（秒）
+  const REEL_SPIN_MS = 700;   // 五軸一起滾動多久後第一軸停
+  const REEL_GAP_MS = 190;    // 之後每軸間隔
+  const REEL_TEASE_MS = 900;  // 期待感那一軸多滾的時間
+  const REEL_SETTLE_MS = 260; // 最後一軸回彈完
   const REEL_STOP_MS = 800; // 全部軸停好所需時間（0.38 秒落下 + 4 × 0.09 秒間隔，再留一點餘裕）
   // 轉軸：每一軸整軸從上方落下，由左到右依序停
   // 免費旋轉門檻：觸發所需的最少 BONUS 數（設定裡最小的 key）
@@ -124,9 +142,8 @@
     board.appendChild(el);
     return el;
   }
-  /* 轉軸。已經出現「門檻減一」個 BONUS 時，後面每一軸多轉一下並發光（期待感），回傳多花的毫秒數 */
-  function spinReels(g) {
-    clearWins();
+  /* 轉軸（減少動態效果時用）：每一軸整軸從上方落下。回傳期待感多花的毫秒數 */
+  function dropReels(g) {
     const step = S.turbo ? REEL_DELAY / 3 : REEL_DELAY, tease = S.turbo || S.hurry ? 0.25 : 0.7;
     let seen = 0, extra = 0;
     for (let c = 0; c < COLS; c++) {
@@ -134,18 +151,90 @@
       if (anticipate) extra += tease;
       for (let r = 0; r < ROWS; r++) {
         const i = r * COLS + c;
-        cells[i].className = anticipate ? 'cell antic' : 'cell';
+        cells[i].className = 'cell';
         setTile(cells[i], g[i]);
         drop(cells[i], ROWS, c * step + extra);
         if (g[i] === BONUS) seen++;
       }
-      if (anticipate) {
-        const done = (c * step + extra + 0.4) * 1000, glow = teaseGlow(c);
-        setTimeout(() => sfx('tease'), (c * step + extra - tease) * 1000);
-        setTimeout(() => { glow.remove(); for (let r = 0; r < ROWS; r++) cells[r * COLS + c].classList.remove('antic'); }, done);
-      }
     }
     return extra * 1000;
+  }
+  /* 一軸的滾動帶：疊在那一軸上、一直往下捲的隨機符號（內容重複兩次，捲到一半接回開頭就看不出接縫） */
+  const STRIP_SYMS = E.SYMBOLS.map((_, id) => id).filter(id => id !== BONUS);
+  function reelStrip(c) {
+    const grid = $('grid'), gap = parseFloat(getComputedStyle(grid).rowGap) || 0, cell = cells[c];
+    const strip = document.createElement('div');
+    strip.className = 'strip';
+    strip.style.left = `calc(${c} * ((100% - ${gap * (COLS - 1)}px) / ${COLS} + ${gap}px))`;
+    strip.style.width = `calc((100% - ${gap * (COLS - 1)}px) / ${COLS})`;
+    const inner = document.createElement('div');
+    inner.className = 'stripin';
+    inner.style.animationDuration = (0.26 + Math.random() * 0.06) + 's';
+    const ratio = cell.offsetWidth / Math.max(1, cell.offsetHeight);
+    const syms = Array.from({ length: ROWS * 3 }, () => STRIP_SYMS[(Math.random() * STRIP_SYMS.length) | 0]);
+    for (const sym of syms.concat(syms)) {
+      const sc = document.createElement('div');
+      sc.className = 'scell';
+      sc.style.aspectRatio = String(ratio);
+      sc.style.marginBottom = gap + 'px';
+      sc.innerHTML = '<div class="tile"></div>';
+      setTile(sc, sym);
+      inner.appendChild(sc);
+    }
+    strip.appendChild(inner);
+    grid.appendChild(strip);
+    return strip;
+  }
+  /* 一軸停下：拿掉滾動帶，真正的符號從上方一點點落定並回彈 */
+  function landReel(c, strip) {
+    strip.remove();
+    for (let r = 0; r < ROWS; r++) {
+      const el = cells[r * COLS + c];
+      el.classList.remove('hide');
+      el.style.transition = 'none';
+      el.style.transform = 'translateY(-28%)';
+      el.style.opacity = '1';
+      void el.offsetWidth;
+      el.style.transition = `transform ${S.turbo || S.hurry ? 0.12 : 0.26}s cubic-bezier(.3,1.6,.5,1)`;
+      el.style.transform = 'translateY(0)';
+    }
+    sfx('stop');
+  }
+  const REDUCED = matchMedia('(prefers-reduced-motion: reduce)');
+  /* 轉軸：五軸一起往下滾，一段時間後由左到右依序停。已經出現「門檻減一」個 BONUS 時，後面的軸發光並多滾一下（期待感）。
+     等待都用 sleep()，所以快速模式、或滾動中點盤面加速（S.hurry）都會立刻變快。整段播完才回傳。 */
+  async function spinReels(g) {
+    clearWins();
+    if (REDUCED.matches) {
+      const extra = dropReels(g);
+      await sleep(REEL_STOP_MS);
+      if (extra) await new Promise(r => setTimeout(r, extra));
+      return;
+    }
+    const strips = [];
+    for (let c = 0; c < COLS; c++) {
+      for (let r = 0; r < ROWS; r++) {
+        const el = cells[r * COLS + c];
+        el.className = 'cell hide';
+        el.style.transition = 'none'; el.style.transform = 'none'; el.style.opacity = '1';
+        setTile(el, g[r * COLS + c]);
+      }
+      strips.push(reelStrip(c));
+    }
+    await sleep(REEL_SPIN_MS);
+    let seen = 0;
+    for (let c = 0; c < COLS; c++) {
+      if (seen >= FS_NEED - 1) {
+        const glow = teaseGlow(c);
+        strips[c].classList.add('fast');
+        sfx('tease');
+        await sleep(REEL_TEASE_MS);
+        glow.remove();
+      }
+      landReel(c, strips[c]);
+      for (let r = 0; r < ROWS; r++) if (g[r * COLS + c] === BONUS) seen++;
+      await sleep(c < COLS - 1 ? REEL_GAP_MS : REEL_SETTLE_MS);
+    }
   }
 
   /* 連線顯示 */
@@ -174,7 +263,7 @@
   /* 結算後保留中獎連線：全部連線留在盤面上；兩條以上時每 1.4 秒輪播一條，標出「第 N 線・M 連 +贏分」。
    * 只加框和連線，不改符號本身（不壓暗、不縮放），下一次旋轉時清掉。 */
   /* 中獎說明放哪裡：手機橫式盤面上下沒空間，改放進「贏分」框；其他畫面放在盤面邊緣 */
-  const LANDSCAPE = matchMedia('(max-height:520px) and (orientation:landscape)');
+  const LANDSCAPE = matchMedia('(max-height:520px) and (orientation:landscape), (max-height:520px) and (max-width:599px)');
   function tagHost() { return LANDSCAPE.matches ? $('winBox') : $('board'); }
   LANDSCAPE.addEventListener('change', () => { const t = $('wintag'); if (t) tagHost().appendChild(t); });
   let keepTimer = 0;
@@ -220,7 +309,9 @@
   setInterval(sessLine, 15000);
   function ui() {
     sessLine(); payAtBet();
-    $('poor').hidden = !(!S.busy && S.bal < bet() && S.bal >= BETS[0] && canPlay());
+    const broke = S.bal < BETS[0];   // 連最低投注都不夠
+    $('poor').hidden = !(!S.busy && S.bal < bet() && canPlay());
+    $('poor').textContent = broke ? (ONLINE ? '餘額不足，無法下注' : '點數用完了，可到設定重設') : '餘額不足，請降低投注';
     $('bal').textContent = fmt(S.bal);
     $('betTxt').textContent = fmt(bet());
     $('betMinus').disabled = S.busy || S.bi === 0;
@@ -326,10 +417,8 @@
     async spin(st, ctx) {
       ctx.last = null;   // 新盤面：上一盤的中獎不再保留
       if (st.free) { ctx.fs = [st.index, st.total]; fsTxt(ctx); }
-      const tease = spinReels(st.grid);
       sfx('spin');
-      await sleep(REEL_STOP_MS); // 等最後一軸停好
-      if (tease) await new Promise(r => setTimeout(r, tease)); // 期待感多轉的時間
+      await spinReels(st.grid);   // 滾動到最後一軸停好
       if (st.grid.includes(BONUS)) { sfx('pop'); }
     },
     async expand(st) {
@@ -496,8 +585,9 @@
     S.net = 'connecting'; ui();
     netNotice('連線中…');
     const { FoxWS } = window.FoxWSClient;
+    if (net) { try { net.close(); } catch (e) { /* 舊連線已關 */ } }   // 重試前關掉上一條，免得它在背景用舊權杖一直重連
     net = new FoxWS({
-      url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: localStorage.getItem(TOKEN_KEY),
+      url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: (() => { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } })(),
       onToken: t => { try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ } },
       onState: (st, info) => {
         if (st === 'ready') {
@@ -518,6 +608,14 @@
     try {
       await net.connect();
     } catch (e) {
+      if (e.code === 'bad_request' && net.token && !S.tokReset) {   // 存的權杖壞掉（被改過、截斷）：丟掉它，改用訪客重新連線
+        S.tokReset = true;
+        try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
+        netNotice('登入資料損壞，改用訪客重新連線…');
+        S.net = 'down'; ui();
+        setTimeout(goOnline, 800);
+        return;
+      }
       if (e.code === 'unauthorized' || e.code === 'frozen') {
         try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
         netNotice(e.code === 'frozen' ? e.message : '登入已失效，請重新整理頁面');
@@ -728,6 +826,7 @@
       e.preventDefault();
       if (!S.busy) play(); else S.hurry = true;   // 播放中再按：本局剩下的動畫加速
     } else if (e.code === 'Escape') {
+      $('betpop').classList.remove('show');
       mSet.classList.remove('show'); mLeave.classList.remove('show'); autopop.classList.remove('show');
     }
   });
@@ -779,6 +878,7 @@
   const SFX = {
     tease: (d, t) => tone(d, 330, t, 0.6, 'sine', 0.2, 880),
     spin:  (d, t) => tone(d, 180, t, 0.18, 'triangle', 0.25, 420),
+    stop:  (d, t) => tone(d, 150, t, 0.07, 'square', 0.1, 90),
     win:   (d, t, n) => { const k = Math.min(4, Math.max(1, n || 1)); for (let i = 0; i < k; i++) tone(d, PENT[Math.min(8, 2 + i * 2)], t + i * 0.07, 0.28, 'triangle', 0.28); },
     pop:   (d, t) => tone(d, 520, t, 0.12, 'square', 0.12, 180),
     wild:  (d, t) => { for (let j = 0; j < 4; j++) tone(d, PENT[4 + j] * 1.5, t + j * 0.05, 0.22, 'sine', 0.22); },
